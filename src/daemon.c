@@ -16,591 +16,483 @@
 ** limitations under the License.
 */
 
-#define _GNU_SOURCE /* for unshare() */
-
+#define _GNU_SOURCE
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <sys/select.h>
-#include <sys/time.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/signalfd.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <limits.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <getopt.h>
-#include <stdint.h>
-#include <pwd.h>
-#include <sys/mount.h>
-#include <sys/stat.h>
-#include <stdarg.h>
-#include <sys/types.h>
-#include <pthread.h>
-#include <sched.h>
-#include <termios.h>
 #include <signal.h>
 #include <string.h>
 
 #include "su.h"
-#include "utils.h"
 #include "pts.h"
 
 int is_daemon = 0;
 int daemon_from_uid = 0;
 int daemon_from_pid = 0;
 
-// Constants for the atty bitfield
-#define ATTY_IN     1
-#define ATTY_OUT    2
-#define ATTY_ERR    4
+#define ATTY_IN  1
+#define ATTY_OUT 2
+#define ATTY_ERR 4
+#define DAEMON_PROTOCOL 2
+#define DAEMON_MAGIC 0x53554432
+#define MAX_REQUEST_SIZE (2 * 1024 * 1024)
+#ifndef SU_SOCKET_NAME
+#define SU_SOCKET_NAME "SUPERUSER"
+#endif
 
-/*
- * Receive a file descriptor from a Unix socket.
- * Contributed by @mkasick
- *
- * Returns the file descriptor on success, or -1 if a file
- * descriptor was not actually included in the message
- *
- * On error the function terminates by calling exit(-1)
- */
-static int recv_fd(int sockfd) {
-    // Need to receive data from the message, otherwise don't care about it.
-    char iovbuf;
+extern char **environ;
 
-    struct iovec iov = {
-        .iov_base = &iovbuf,
-        .iov_len  = 1,
-    };
-
-    char cmsgbuf[CMSG_SPACE(sizeof(int))];
-
-    struct msghdr msg = {
-        .msg_iov        = &iov,
-        .msg_iovlen     = 1,
-        .msg_control    = cmsgbuf,
-        .msg_controllen = sizeof(cmsgbuf),
-    };
-
-    if (recvmsg(sockfd, &msg, MSG_WAITALL) != 1) {
-        goto error;
+/* SOCK_STREAM has no message boundaries, even for an integer. */
+static int read_full(int fd, void *data, size_t size) {
+    char *p = data;
+    while (size) {
+        ssize_t n = read(fd, p, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0) errno = ECONNRESET;
+            return -1;
+        }
+        p += n;
+        size -= n;
     }
-
-    // Was a control message actually sent?
-    switch (msg.msg_controllen) {
-    case 0:
-        // No, so the file descriptor was closed and won't be used.
-        return -1;
-    case sizeof(cmsgbuf):
-        // Yes, grab the file descriptor from it.
-        break;
-    default:
-        goto error;
-    }
-
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-
-    if (cmsg             == NULL                  ||
-        cmsg->cmsg_len   != CMSG_LEN(sizeof(int)) ||
-        cmsg->cmsg_level != SOL_SOCKET            ||
-        cmsg->cmsg_type  != SCM_RIGHTS) {
-error:
-        LOGE("unable to read fd");
-        exit(-1);
-    }
-
-    return *(int *)CMSG_DATA(cmsg);
+    return 0;
 }
 
-/*
- * Send a file descriptor through a Unix socket.
- * Contributed by @mkasick
- *
- * On error the function terminates by calling exit(-1)
- *
- * fd may be -1, in which case the dummy data is sent,
- * but no control message with the FD is sent.
- */
-static void send_fd(int sockfd, int fd) {
-    // Need to send some data in the message, this will do.
-    struct iovec iov = {
-        .iov_base = "",
-        .iov_len  = 1,
-    };
-
-    struct msghdr msg = {
-        .msg_iov        = &iov,
-        .msg_iovlen     = 1,
-    };
-
-    char cmsgbuf[CMSG_SPACE(sizeof(int))];
-
-    if (fd != -1) {
-        // Is the file descriptor actually open?
-        if (fcntl(fd, F_GETFD) == -1) {
-            if (errno != EBADF) {
-                goto error;
-            }
-            // It's closed, don't send a control message or sendmsg will EBADF.
-        } else {
-            // It's open, send the file descriptor in a control message.
-            msg.msg_control    = cmsgbuf;
-            msg.msg_controllen = sizeof(cmsgbuf);
-
-            struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-
-            cmsg->cmsg_len   = CMSG_LEN(sizeof(int));
-            cmsg->cmsg_level = SOL_SOCKET;
-            cmsg->cmsg_type  = SCM_RIGHTS;
-
-            *(int *)CMSG_DATA(cmsg) = fd;
+static int write_full(int fd, const void *data, size_t size) {
+    const char *p = data;
+    while (size) {
+        ssize_t n = send(fd, p, size, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0) errno = EIO;
+            return -1;
         }
+        p += n;
+        size -= n;
     }
-
-    if (sendmsg(sockfd, &msg, 0) != 1) {
-error:
-        PLOGE("unable to send fd");
-        exit(-1);
-    }
+    return 0;
 }
 
 static int read_int(int fd) {
-    int val;
-    int len = read(fd, &val, sizeof(int));
-    if (len != sizeof(int)) {
-        LOGE("unable to read int: %d", len);
-        exit(-1);
+    int value;
+    if (read_full(fd, &value, sizeof(value)) < 0) {
+        PLOGE("read protocol integer");
+        exit(EXIT_FAILURE);
     }
-    return val;
+    return value;
 }
 
-static void write_int(int fd, int val) {
-    int written = write(fd, &val, sizeof(int));
-    if (written != sizeof(int)) {
-        PLOGE("unable to write int");
-        exit(-1);
-    }
-}
-
-static char* read_string(int fd) {
-    int len = read_int(fd);
-    if (len > PATH_MAX || len < 0) {
-        LOGE("invalid string length %d", len);
-        exit(-1);
-    }
-    char* val = malloc(sizeof(char) * (len + 1));
-    if (val == NULL) {
-        LOGE("unable to malloc string");
-        exit(-1);
-    }
-    val[len] = '\0';
-    int amount = read(fd, val, len);
-    if (amount != len) {
-        LOGE("unable to read string");
-        exit(-1);
-    }
-    return val;
-}
-
-static void write_string(int fd, char* val) {
-    int len = strlen(val);
-    write_int(fd, len);
-    int written = write(fd, val, len);
-    if (written != len) {
-        PLOGE("unable to write string");
-        exit(-1);
+static void write_int(int fd, int value) {
+    if (write_full(fd, &value, sizeof(value)) < 0) {
+        PLOGE("write protocol integer");
+        exit(EXIT_FAILURE);
     }
 }
 
-static int run_daemon_child(int infd, int outfd, int errfd, int argc, char** argv) {
-    if (-1 == dup2(outfd, STDOUT_FILENO)) {
-        PLOGE("dup2 child outfd");
-        exit(-1);
+static char *read_string(int fd, size_t *budget) {
+    int size = read_int(fd);
+    if (size < 0 || size > 128 * 1024 || (size_t)size > *budget) {
+        LOGE("invalid request string length: %d", size);
+        exit(EXIT_FAILURE);
     }
-
-    if (-1 == dup2(errfd, STDERR_FILENO)) {
-        PLOGE("dup2 child errfd");
-        exit(-1);
+    *budget -= size;
+    char *value = malloc((size_t)size + 1);
+    if (!value || read_full(fd, value, size) < 0) {
+        PLOGE("read protocol string");
+        exit(EXIT_FAILURE);
     }
+    value[size] = '\0';
+    return value;
+}
 
-    if (-1 == dup2(infd, STDIN_FILENO)) {
-        PLOGE("dup2 child infd");
-        exit(-1);
+static void write_string(int fd, const char *value) {
+    size_t size = strlen(value);
+    if (size > 128 * 1024) {
+        LOGE("request string too long");
+        exit(EXIT_FAILURE);
     }
+    write_int(fd, size);
+    if (write_full(fd, value, size) < 0) {
+        PLOGE("write protocol string");
+        exit(EXIT_FAILURE);
+    }
+}
 
-    close(infd);
-    close(outfd);
-    close(errfd);
+static int recv_fd(int socketfd) {
+    char byte;
+    struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)
+    };
+    ssize_t n;
+    do {
+        n = recvmsg(socketfd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+    if (n != 1 || (msg.msg_flags & MSG_CTRUNC))
+        goto fail;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg)
+        return -1; /* This stream uses the PTY. */
+    if (cmsg->cmsg_len != CMSG_LEN(sizeof(int)) ||
+        cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
+        goto fail;
+    int fd;
+    memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+    return fd;
+fail:
+    LOGE("unable to receive fd");
+    exit(EXIT_FAILURE);
+}
 
-    return su_main(argc, argv, 0);
+static void send_fd(int socketfd, int fd) {
+    char byte = 0;
+    struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    if (fd >= 0) {
+        memset(&control, 0, sizeof(control));
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = sizeof(control.bytes);
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
+    }
+    ssize_t n;
+    do {
+        n = sendmsg(socketfd, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n != 1) {
+        PLOGE("send fd");
+        exit(EXIT_FAILURE);
+    }
+}
+
+static socklen_t daemon_address(struct sockaddr_un *address) {
+    memset(address, 0, sizeof(*address));
+    address->sun_family = AF_UNIX;
+    memcpy(address->sun_path + 1, SU_SOCKET_NAME, sizeof(SU_SOCKET_NAME) - 1);
+    return offsetof(struct sockaddr_un, sun_path) + sizeof(SU_SOCKET_NAME);
+}
+
+static void close_streams(int streams[3]) {
+    for (int i = 0; i < 3; ++i) {
+        if (streams[i] > STDERR_FILENO) {
+            int fd = streams[i];
+            close(fd);
+            for (int j = i; j < 3; ++j)
+                if (streams[j] == fd) streams[j] = -1;
+        }
+    }
+}
+
+static void signal_session(pid_t child, int sig) {
+    /* Before setsid() succeeds the process group may not exist yet. */
+    if (kill(-child, sig) < 0 && errno == ESRCH)
+        kill(child, sig);
+}
+
+static int monitor_child(int fd, pid_t child) {
+    int connected = 1, status;
+    sigset_t signals, previous;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGCHLD);
+    int masked = sigprocmask(SIG_BLOCK, &signals, &previous) == 0;
+    int signal_fd = masked ? signalfd(-1, &signals, SFD_CLOEXEC | SFD_NONBLOCK) : -1;
+    for (;;) {
+        pid_t result = waitpid(child, &status, WNOHANG);
+        if (result == child)
+            break;
+        if (result < 0 && errno != EINTR) {
+            status = -1;
+            break;
+        }
+        struct pollfd fds[] = {
+            { .fd = connected ? fd : -1, .events = POLLIN },
+            { .fd = signal_fd, .events = POLLIN }
+        };
+        int ret = poll(fds, 2, signal_fd < 0 ? 100 : -1);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            signal_session(child, SIGHUP);
+            connected = 0;
+            continue;
+        }
+        if (fds[1].revents & POLLIN) {
+            struct signalfd_siginfo info;
+            while (read(signal_fd, &info, sizeof(info)) == sizeof(info)) {}
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            int sig;
+            if (read_full(fd, &sig, sizeof(sig)) < 0) {
+                signal_session(child, SIGHUP);
+                connected = 0;
+            } else if (sig > 0 && sig < NSIG && sig != SIGCHLD) {
+                signal_session(child, sig);
+            }
+        }
+    }
+    if (signal_fd >= 0) close(signal_fd);
+    if (masked) sigprocmask(SIG_SETMASK, &previous, NULL);
+    int code = status < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) :
+               WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+    if (connected)
+        write_full(fd, &code, sizeof(code));
+    return code;
 }
 
 static int daemon_accept(int fd) {
+    if (read_int(fd) != DAEMON_PROTOCOL || read_int(fd) != DAEMON_MAGIC) {
+        LOGE("incompatible su client; restart daemon with the matching binary");
+        return -1;
+    }
     is_daemon = 1;
-    int pid = read_int(fd);
-    LOGD("remote pid: %d", pid);
-    char *pts_slave = read_string(fd);
-    LOGD("remote pts_slave: %s", pts_slave);
+    size_t budget = MAX_REQUEST_SIZE;
+    char *slave_name = read_string(fd, &budget);
     daemon_from_uid = read_int(fd);
-    LOGD("remote uid: %d", daemon_from_uid);
     daemon_from_pid = read_int(fd);
-    LOGD("remote req pid: %d", daemon_from_pid);
-
+    /* Credentials identify the initiator; there is still no authorization policy. */
     struct ucred credentials;
-    int ucred_length = sizeof(struct ucred);
-    /* fill in the user data structure */
-    if(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, (unsigned int *)&ucred_length)) {
-        LOGE("could obtain credentials from unix domain socket");
-        exit(-1);
+    socklen_t size = sizeof(credentials);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) < 0) {
+        PLOGE("SO_PEERCRED");
+        exit(EXIT_FAILURE);
     }
-    // if the credentials on the other side of the wire are NOT root,
-    // we can't trust anything being sent.
-    if (credentials.uid != 0) {
-        daemon_from_uid = credentials.uid;
-        pid = credentials.pid;
-        daemon_from_pid = credentials.pid;
-    }
-
-    // The the FDs for each of the streams
-    int infd  = recv_fd(fd);
-    int outfd = recv_fd(fd);
-    int errfd = recv_fd(fd);
+    daemon_from_uid = credentials.uid;
 
     int argc = read_int(fd);
-    if (argc < 0 || argc > 512) {
-        LOGE("unable to allocate args: %d", argc);
-        exit(-1);
-    }
-    LOGD("remote args: %d", argc);
-    char** argv = (char**)malloc(sizeof(char*) * (argc + 1));
-    argv[argc] = NULL;
-    int i;
-    for (i = 0; i < argc; i++) {
-        argv[i] = read_string(fd);
-    }
+    if (argc < 1 || argc > 512) exit(EXIT_FAILURE);
+    char **argv = calloc((size_t)argc + 1, sizeof(*argv));
+    if (!argv) exit(EXIT_FAILURE);
+    for (int i = 0; i < argc; ++i) argv[i] = read_string(fd, &budget);
 
-    // ack
-    write_int(fd, 1);
+    char *cwd = read_string(fd, &budget);
+    mode_t mask = read_int(fd) & 0777;
+    int envc = read_int(fd);
+    if (envc < 0 || envc > 4096) exit(EXIT_FAILURE);
+    char **env = calloc((size_t)envc + 1, sizeof(*env));
+    if (!env) exit(EXIT_FAILURE);
+    for (int i = 0; i < envc; ++i) env[i] = read_string(fd, &budget);
 
-    // Fork the child process. The fork has to happen before calling
-    // setsid() and opening the pseudo-terminal so that the parent
-    // is not affected
-    int child = fork();
+    int streams[3];
+    for (int i = 0; i < 3; ++i) streams[i] = recv_fd(fd);
+    pid_t child = fork();
     if (child < 0) {
-        // fork failed, send a return code and bail out
-        PLOGE("unable to fork");
-        write(fd, &child, sizeof(int));
-        close(fd);
-        return child;
+        PLOGE("fork command");
+        write_int(fd, -1);
+        exit(EXIT_FAILURE);
     }
-
     if (child != 0) {
-        // In parent, wait for the child to exit, and send the exit code
-        // across the wire.
-        int status, code;
-
-        free(pts_slave);
-
-        LOGD("waiting for child exit");
-        if (waitpid(child, &status, 0) > 0) {
-            code = WEXITSTATUS(status);
-        }
-        else {
-            code = -1;
-        }
-
-        // Pass the return code back to the client
-        LOGD("sending code");
-        if (write(fd, &code, sizeof(int)) != sizeof(int)) {
-            PLOGE("unable to write exit code");
-        }
-
+        /* Do not keep pipe readers/writers alive while waiting for the command. */
+        close_streams(streams);
+        free(slave_name);
+        free(cwd);
+        for (int i = 0; i < argc; ++i) free(argv[i]);
+        free(argv);
+        for (int i = 0; i < envc; ++i) free(env[i]);
+        free(env);
+        int code = monitor_child(fd, child);
         close(fd);
-        LOGD("child exited");
         return code;
     }
 
-    // We are in the child now
-    // Close the unix socket file descriptor
-    close (fd);
-
-    // Become session leader
-    if (setsid() == (pid_t) -1) {
+    if (setsid() < 0) {
         PLOGE("setsid");
+        exit(EXIT_FAILURE);
     }
-
-    int ptsfd;
-    if (pts_slave[0]) {
-        // Opening the TTY has to occur after the
-        // fork() and setsid() so that it becomes
-        // our controlling TTY and not the daemon's
-        ptsfd = open(pts_slave, O_RDWR);
-        if (ptsfd == -1) {
-            PLOGE("open(pts_slave) daemon");
-            exit(-1);
-        }
-
-        if (infd < 0)  {
-            LOGD("daemon: stdin using PTY");
-            infd  = ptsfd;
-        }
-        if (outfd < 0) {
-            LOGD("daemon: stdout using PTY");
-            outfd = ptsfd;
-        }
-        if (errfd < 0) {
-            LOGD("daemon: stderr using PTY");
-            errfd = ptsfd;
-        }
-    } else {
-        // If a TTY was sent directly, make it the CTTY.
-        if (isatty(infd)) {
-            ioctl(infd, TIOCSCTTY, 1);
+    int slave = -1;
+    if (*slave_name) {
+        slave = open(slave_name, O_RDWR | O_CLOEXEC);
+        if (slave < 0) {
+            PLOGE("open PTY slave");
+            exit(EXIT_FAILURE);
         }
     }
-    free(pts_slave);
+    free(slave_name);
+    for (int i = 0; i < 3; ++i) {
+        int source = streams[i] < 0 ? slave : streams[i];
+        if (source < 0 || dup2(source, i) < 0) {
+            PLOGE("dup2 standard stream");
+            exit(EXIT_FAILURE);
+        }
+    }
+    close_streams(streams);
+    if (slave > STDERR_FILENO) close(slave);
 
-    return run_daemon_child(infd, outfd, errfd, argc, argv);
+    if (chdir(cwd) < 0) {
+        PLOGE("restore client cwd");
+        exit(EXIT_FAILURE);
+    }
+    free(cwd);
+    clearenv();
+    for (int i = 0; i < envc; ++i) {
+        if (putenv(env[i]) < 0) exit(EXIT_FAILURE);
+    }
+    free(env); /* putenv owns no copies; the strings must live until exec. */
+    umask(mask);
+
+    /* Slave is open: the client can now read the master without startup EIO. */
+    write_int(fd, 0);
+    close(fd);
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigprocmask(SIG_SETMASK, &signals, NULL);
+    return su_main(argc, argv, 0);
 }
 
-int run_daemon() {
+int run_daemon(void) {
     if (getuid() != 0 || getgid() != 0) {
-        PLOGE("daemon requires root. uid/gid not root");
+        LOGE("daemon requires root");
         return -1;
     }
-
-    int fd;
-    struct sockaddr_un sun;
-
-    fd = socket(AF_LOCAL, SOCK_STREAM, 0);
-    if (fd < 0) {
-        PLOGE("socket");
+    signal(SIGCHLD, SIG_DFL);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un address;
+    socklen_t size = daemon_address(&address);
+    if (bind(fd, (struct sockaddr *)&address, size) < 0 || listen(fd, 10) < 0) {
+        PLOGE("daemon socket");
+        close(fd);
         return -1;
     }
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC)) {
-        PLOGE("fcntl FD_CLOEXEC");
-        goto err;
-    }
-
-    memset(&sun, 0, sizeof(sun));
-    sun.sun_family = AF_LOCAL;
-    sprintf(sun.sun_path, "%s/server", REQUESTOR_DAEMON_PATH);
-
-    /*
-     * Delete the socket to protect from situations when
-     * something bad occured previously and the kernel reused pid from that process.
-     * Small probability, isn't it.
-     */
-    unlink(sun.sun_path);
-    unlink(REQUESTOR_DAEMON_PATH);
-
-    int previous_umask = umask(027);
-    mkdir(REQUESTOR_DAEMON_PATH, 0777);
-
-    memset(sun.sun_path, 0, sizeof(sun.sun_path));
-    memcpy(sun.sun_path, "\0" "SUPERUSER", strlen("SUPERUSER") + 1);
-
-    if (bind(fd, (struct sockaddr*)&sun, sizeof(sun)) < 0) {
-        PLOGE("daemon bind");
-        goto err;
-    }
-
-    chmod(REQUESTOR_DAEMON_PATH, 0755);
-    chmod(sun.sun_path, 0777);
-
-    umask(previous_umask);
-
-    if (listen(fd, 10) < 0) {
-        PLOGE("daemon listen");
-        goto err;
-    }
-
-    int client;
-    while ((client = accept(fd, NULL, NULL)) > 0) {
-        if (fork_zero_fucks() == 0) {
+    for (;;) {
+        int client = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            PLOGE("accept");
+            close(fd);
+            return -1;
+        }
+        int pid = fork_zero_fucks();
+        if (pid == 0) {
             close(fd);
             return daemon_accept(client);
         }
-        else {
-            close(client);
-        }
-    }
-
-    LOGE("daemon exiting");
-err:
-    close(fd);
-    return -1;
-}
-
-// List of signals which cause process termination
-static int quit_signals[] = { SIGALRM, SIGHUP, SIGPIPE, SIGQUIT, SIGTERM, SIGINT, 0 };
-
-static void sighandler(int sig) {
-    LOGE("Caught sig %d", sig);
-    restore_stdin();
-
-    // Assume we'll only be called before death
-    // See note before sigaction() in set_stdin_raw()
-    //
-    // Now, close all standard I/O to cause the pumps
-    // to exit so we can continue and retrieve the exit
-    // code
-    close(STDIN_FILENO);
-    close(STDOUT_FILENO);
-    close(STDERR_FILENO);
-
-    // Put back all the default handlers
-    struct sigaction act;
-    int i;
-
-    memset(&act, '\0', sizeof(act));
-    act.sa_handler = SIG_DFL;
-    for (i = 0; quit_signals[i]; i++) {
-        if (sigaction(quit_signals[i], &act, NULL) < 0) {
-            PLOGE("Error removing signal handler");
-            continue;
-        }
+        close(client);
     }
 }
 
-/**
- * Setup signal handlers trap signals which should result in program termination
- * so that we can restore the terminal to its normal state and retrieve the 
- * return code.
- */
-static void setup_sighandlers(void) {
-    struct sigaction act;
-    int i;
-
-    // Install the termination handlers
-    // Note: we're assuming that none of these signal handlers are already trapped.
-    // If they are, we'll need to modify this code to save the previous handler and
-    // call it after we restore stdin to its previous state.
-    memset(&act, '\0', sizeof(act));
-    act.sa_handler = &sighandler;
-    for (i = 0; quit_signals[i]; i++) {
-        if (sigaction(quit_signals[i], &act, NULL) < 0) {
-            PLOGE("Error installing signal handler");
-            continue;
-        }
-    }
+static struct tty_state active_tty = {
+    .master = -1, .terminal = -1, .input = -1, .output = -1, .signal_fd = -1
+};
+static void client_cleanup(void) {
+    tty_cleanup(&active_tty);
 }
 
-int connect_daemon(int argc, char *argv[], int ppid) {
-    int uid = getuid();
-    int ptmx;
-    char pts_slave[PATH_MAX];
+static int same_terminal(int a, int b) {
+    unsigned int xdev, ydev;
+    if (ioctl(a, TIOCGDEV, &xdev) == 0 && ioctl(b, TIOCGDEV, &ydev) == 0)
+        return xdev == ydev; /* Also handles /dev/tty aliases. */
+    struct stat x, y;
+    return isatty(a) && isatty(b) && fstat(a, &x) == 0 && fstat(b, &y) == 0 &&
+           x.st_dev == y.st_dev && x.st_rdev == y.st_rdev;
+}
 
-    struct sockaddr_un sun;
-
-    // Open a socket to the daemon
-    int socketfd = socket(AF_LOCAL, SOCK_STREAM, 0);
-    if (socketfd < 0) {
-        PLOGE("socket");
-        exit(-1);
-    }
-    if (fcntl(socketfd, F_SETFD, FD_CLOEXEC)) {
-        PLOGE("fcntl FD_CLOEXEC");
-        exit(-1);
-    }
-
-    memset(&sun, 0, sizeof(sun));
-    sun.sun_family = AF_LOCAL;
-    sprintf(sun.sun_path, "%s/server", REQUESTOR_DAEMON_PATH);
-
-    memset(sun.sun_path, 0, sizeof(sun.sun_path));
-    memcpy(sun.sun_path, "\0" "SUPERUSER", strlen("SUPERUSER") + 1);
-
-    if (0 != connect(socketfd, (struct sockaddr*)&sun, sizeof(sun))) {
-        PLOGE("connect");
-        exit(-1);
+int connect_daemon(int argc, char *argv[], int ppid, int use_pty) {
+    struct sockaddr_un address;
+    int socketfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    socklen_t size = daemon_address(&address);
+    if (socketfd < 0 ||
+        connect(socketfd, (struct sockaddr *)&address, size) < 0) {
+        PLOGE("connect daemon");
+        exit(EXIT_FAILURE);
     }
 
-    LOGD("connecting client %d", getpid());
-
-    // Determine which one of our streams are attached to a TTY
-    int atty = 0;
-
-    // Send TTYs directly (instead of proxying with a PTY) if
-    // the SUPERUSER_SEND_TTY environment variable is set.
-    if (getenv("SUPERUSER_SEND_TTY") == NULL) {
-        if (isatty(STDIN_FILENO))  atty |= ATTY_IN;
-        if (isatty(STDOUT_FILENO)) atty |= ATTY_OUT;
-        if (isatty(STDERR_FILENO)) atty |= ATTY_ERR;
+    int atty = 0, terminal = -1;
+    char slave_name[PATH_MAX] = "";
+    if (use_pty && !getenv("SUPERUSER_SEND_TTY")) {
+        for (int i = 0; i < 3; ++i)
+            if (isatty(i)) { terminal = i; break; }
+        if (terminal >= 0) {
+            /* Different terminals keep their own direct FD and output route. */
+            for (int i = 0; i < 3; ++i)
+                if (same_terminal(terminal, i)) atty |= 1 << i;
+        }
     }
-
+    atexit(client_cleanup);
     if (atty) {
-        // We need a PTY. Get one.
-        ptmx = pts_open(pts_slave, sizeof(pts_slave));
-        if (ptmx < 0) {
-            PLOGE("pts_open");
-            exit(-1);
+        int master = pts_open(slave_name, sizeof(slave_name), terminal, atty & ATTY_IN);
+        if (master < 0) {
+            PLOGE("initialize PTY");
+            exit(EXIT_FAILURE);
         }
-    } else {
-        pts_slave[0] = '\0';
+        int output = atty & ATTY_OUT ? STDOUT_FILENO :
+                     atty & ATTY_ERR ? STDERR_FILENO : -1;
+        if (tty_prepare(&active_tty, master, terminal, atty & ATTY_IN, output) < 0) {
+            PLOGE("prepare terminal");
+            exit(EXIT_FAILURE);
+        }
+    } else if (tty_prepare(&active_tty, -1, -1, 0, -1) < 0) {
+        PLOGE("prepare signal forwarding");
+        exit(EXIT_FAILURE);
     }
 
-    // Send some info to the daemon, starting with our PID
-    write_int(socketfd, getpid());
-    // Send the slave path to the daemon
-    // (This is "" if we're not using PTYs)
-    write_string(socketfd, pts_slave);
-    // User ID
-    write_int(socketfd, uid);
-    // Parent PID
+    /* Old daemons interpret the second integer as an invalid string length. */
+    write_int(socketfd, DAEMON_PROTOCOL);
+    write_int(socketfd, DAEMON_MAGIC);
+    write_string(socketfd, slave_name);
+    write_int(socketfd, getuid());
     write_int(socketfd, ppid);
-
-    // Send stdin
-    if (atty & ATTY_IN) {
-        // Using PTY
-        send_fd(socketfd, -1);
-    } else {
-        send_fd(socketfd, STDIN_FILENO);
-    }
-
-    // Send stdout
-    if (atty & ATTY_OUT) {
-        // Forward SIGWINCH
-        watch_sigwinch_async(STDOUT_FILENO, ptmx);
-
-        // Using PTY
-        send_fd(socketfd, -1);
-    } else {
-        send_fd(socketfd, STDOUT_FILENO);
-    }
-
-    // Send stderr
-    if (atty & ATTY_ERR) {
-        // Using PTY
-        send_fd(socketfd, -1);
-    } else {
-        send_fd(socketfd, STDERR_FILENO);
-    }
-
-    // Number of command line arguments
     write_int(socketfd, argc);
+    for (int i = 0; i < argc; ++i) write_string(socketfd, argv[i]);
 
-    // Command line arguments
-    int i;
-    for (i = 0; i < argc; i++) {
-        write_string(socketfd, argv[i]);
+    char *cwd = getcwd(NULL, 0);
+    if (!cwd) {
+        PLOGE("getcwd");
+        exit(EXIT_FAILURE);
     }
+    write_string(socketfd, cwd);
+    free(cwd);
+    mode_t mask = umask(0);
+    umask(mask);
+    write_int(socketfd, mask);
+    int envc = 0;
+    while (environ[envc]) ++envc;
+    write_int(socketfd, envc);
+    for (int i = 0; i < envc; ++i) write_string(socketfd, environ[i]);
+    for (int i = 0; i < 3; ++i)
+        send_fd(socketfd, atty & (1 << i) ? -1 : i);
+    /* Only the command should keep pipe/file endpoints alive. */
+    for (int i = 0; i < 3; ++i)
+        if (!(atty & (1 << i)) && !isatty(i)) close(i);
 
-    // Wait for acknowledgement from daemon
-    read_int(socketfd);
-
-    if (atty & ATTY_IN) {
-        setup_sighandlers();
-        pump_stdin_async(ptmx);
+    if (read_int(socketfd) != 0) {
+        client_cleanup();
+        close(socketfd);
+        return EXIT_FAILURE;
     }
-    if (atty & ATTY_OUT) {
-        pump_stdout_blocking(ptmx);
+    /* Initial size, termios and local raw mode preceded the entire request. */
+    int sig = tty_pump(&active_tty, socketfd);
+    if (sig != 0) {
+        int cancel = sig > 0 ? sig : SIGHUP;
+        write_full(socketfd, &cancel, sizeof(cancel));
+        client_cleanup();
+        close(socketfd);
+        return sig > 0 ? 128 + sig : EXIT_FAILURE;
     }
+    client_cleanup();
 
-    // Get the exit code
     int code = read_int(socketfd);
     close(socketfd);
-    LOGD("client exited %d", code);
-
     return code;
 }

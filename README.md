@@ -21,6 +21,40 @@ total 44
 
 Alternatively, check the releases tab for a precompiled `su` binary.
 
+### Terminal and pipe behavior
+
+`su` opens an interactive root shell using a PTY for standard streams attached to
+the same terminal. The initial terminal size and attributes are copied before the
+command starts; subsequent window changes are forwarded. Terminal settings are
+restored when the session ends, including catchable termination signals.
+
+`su -c 'command'` passes the original standard streams directly, like MagiskSU.
+Use `su -i -c 'command'` (or `--interactive`) when the command needs a proxied
+terminal. Only streams already attached to a terminal use the PTY: files and pipes
+remain direct descriptors. In particular, `su -i -c 'command' | consumer` keeps
+terminal stderr separate from the stdout pipe. If stdout and stderr both refer to
+the same terminal, their PTY output is naturally combined on that terminal.
+Descriptors pointing to a different terminal are passed directly.
+
+The PTY pump uses `poll` and `signalfd`, bounded input/output buffers, and
+nonblocking writes. It also follows window changes when stdin is a pipe and only
+an output stream is a terminal. `SUPERUSER_SEND_TTY` still bypasses PTY proxying.
+
+Commands inherit the client's working directory, umask and sanitized environment,
+including `TERM`. Unless `-p`/`-m` is given, the existing target-user environment
+adjustments still apply. Closed standard descriptors are replaced with
+`/dev/null`. Pipe endpoints are closed in waiting processes so EOF and EPIPE do
+not depend on the command exiting. Signal termination is reported as `128 + signal`.
+
+**Update the client and restart `su --daemon` together.** The request protocol and
+abstract socket address encoding have changed; an old daemon is not compatible.
+
+### Regression tests
+
+See [tests/README.md](tests/README.md) for the native Android integration suite.
+It uses an isolated socket and temporary binaries and does not replace the device's
+installed `su`.
+
 ### Installing on Corellium Android Devices
 
 Build the binaries in this repository following the directions in the `Build` section. Then on

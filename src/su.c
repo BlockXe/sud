@@ -71,14 +71,19 @@ unsigned get_radio_uid() {
 
 int fork_zero_fucks() {
     int pid = fork();
-    if (pid) {
+    if (pid < 0) {
+        PLOGE("fork request handler");
+        return -1;
+    }
+    if (pid > 0) {
         int status;
-        waitpid(pid, &status, 0);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         return pid;
     }
     else {
-        if ((pid = fork()))
-            exit(0);
+        pid = fork();
+        if (pid < 0) _exit(EXIT_FAILURE);
+        if (pid > 0) _exit(0);
         return 0;
     }
 }
@@ -363,6 +368,7 @@ static void usage(int status) {
     "Options:\n"
     "  --daemon                      start the su daemon agent\n"
     "  -c, --command COMMAND         pass COMMAND to the invoked shell\n"
+    "  -i, --interactive             proxy terminal streams through a PTY with -c\n"
     "  -h, --help                    display this help message and exit\n"
     "  -, -l, --login                pretend the shell to be a login shell\n"
     "  -m, -p,\n"
@@ -441,40 +447,27 @@ static __attribute__ ((noreturn)) void allow(struct su_context *ctx) {
     exit(EXIT_FAILURE);
 }
 
-static void fork_for_samsung(void)
-{
-    // Samsung CONFIG_SEC_RESTRICT_SETUID wants the parent process to have
-    // EUID 0, or else our setresuid() calls will be denied.  So make sure
-    // all such syscalls are executed by a child process.
-    int rv;
-
-    switch (fork()) {
-    case 0:
-        return;
-    case -1:
-        PLOGE("fork");
-        exit(1);
-    default:
-        if (wait(&rv) < 0) {
-            exit(1);
-        } else {
-            exit(WEXITSTATUS(rv));
-        }
-    }
-}
-
 int main(int argc, char *argv[]) {
     return su_main(argc, argv, 1);
 }
 
 int su_main(int argc, char *argv[], int need_client) {
+    /* Reserve 0/1/2 before creating sockets or receiving descriptors. */
+    for (int i = 0; i < 3; ++i) {
+        if (fcntl(i, F_GETFD) < 0 && errno == EBADF) {
+            int fd = open("/dev/null", i == 0 ? O_RDONLY : O_WRONLY);
+            if (fd < 0 || (fd != i && dup2(fd, i) < 0))
+                exit(EXIT_FAILURE);
+            if (fd != i) close(fd);
+        }
+    }
     // start up in daemon mode if prompted
     if (argc == 2 && strcmp(argv[1], "--daemon") == 0) {
         return run_daemon();
     }
 
     int ppid = getppid();
-    fork_for_samsung();
+    /* The daemon already forks under a root parent before setting identity. */
 
     // Sanitize all secure environment variables (from linker_environ.c in AOSP linker).
     /* The same list than GLibc at this point */
@@ -541,9 +534,11 @@ int su_main(int argc, char *argv[], int need_client) {
     };
     struct stat st;
     int c, socket_serv_fd, fd;
+    int force_pty = 0;
     char buf[64], *result;
     struct option long_opts[] = {
         { "command",            required_argument,    NULL, 'c' },
+        { "interactive",        no_argument,          NULL, 'i' },
         { "help",            no_argument,        NULL, 'h' },
         { "login",            no_argument,        NULL, 'l' },
         { "preserve-environment",    no_argument,        NULL, 'p' },
@@ -552,11 +547,14 @@ int su_main(int argc, char *argv[], int need_client) {
         { NULL, 0, NULL, 0 },
     };
 
-    while ((c = getopt_long(argc, argv, "+c:hlmps:Vv", long_opts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "+c:hilmps:Vv", long_opts, NULL)) != -1) {
         switch(c) {
         case 'c':
             ctx.to.shell = DEFAULT_SHELL;
             ctx.to.command = optarg;
+            break;
+        case 'i':
+            force_pty = 1;
             break;
         case 'h':
             usage(EXIT_SUCCESS);
@@ -586,7 +584,7 @@ int su_main(int argc, char *argv[], int need_client) {
 
     if (need_client) {
         LOGD("starting daemon client %d %d", getuid(), geteuid());
-        return connect_daemon(argc, argv, ppid);
+        return connect_daemon(argc, argv, ppid, force_pty || !ctx.to.command);
     }
 
     if (optind < argc && !strcmp(argv[optind], "-")) {
@@ -628,6 +626,8 @@ int su_main(int argc, char *argv[], int need_client) {
     user_init(&ctx);
 
     // Allow everything
+    ctx.umask = umask(0);
+    umask(ctx.umask);
     allow(&ctx);
 
     // odd perms on superuser data dir
