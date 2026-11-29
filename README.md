@@ -21,6 +21,14 @@ total 44
 
 Alternatively, check the releases tab for a precompiled `su` binary.
 
+`make su-compat` builds `bin/su-compat`, a variant where `-c` automatically
+proxies terminal streams through a PTY. It does not accept or advertise `-i` or
+`--interactive`. Pipes and files are still passed directly; a PTY is only used
+for streams attached to a terminal, and `SUPERUSER_SEND_TTY` still bypasses it.
+Install this binary as `su` when that behavior is required. `make` / `make su`
+continues to build the default variant as `bin/su`. The variants use separate
+object files and can be built together with `make su su-compat` without cleaning.
+
 ### Terminal and pipe behavior
 
 `su` opens an interactive root shell using a PTY for standard streams attached to
@@ -28,7 +36,7 @@ the same terminal. The initial terminal size and attributes are copied before th
 command starts; subsequent window changes are forwarded. Terminal settings are
 restored when the session ends, including catchable termination signals.
 
-`su -c 'command'` passes the original standard streams directly, like MagiskSU.
+In the default build, `su -c 'command'` passes the original standard streams directly, like MagiskSU.
 Use `su -i -c 'command'` (or `--interactive`) when the command needs a proxied
 terminal. Only streams already attached to a terminal use the PTY: files and pipes
 remain direct descriptors. In particular, `su -i -c 'command' | consumer` keeps

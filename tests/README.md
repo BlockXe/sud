@@ -34,3 +34,13 @@ case has a timeout. It covers:
 Test binaries stay in `/data/local/tmp/sud-tty-regression` for inspection. The test
 daemon is stopped on normal completion. No system `su`, init service, mount or
 SELinux configuration is changed.
+
+To test the `make su-compat` behavior, add `-DSU_COMPAT_PTY=1` to the isolated
+client's compilation command, then append `compat` when invoking the runner:
+
+```sh
+adb shell 'cd /data/local/tmp/sud-tty-regression && ./tty-regression /data/local/tmp/sud-tty-regression/su-test compat'
+```
+
+In this mode the runner uses `-c` without `-i`, verifies that it gets a new PTY,
+and checks that both `-i` and `--interactive` are rejected and absent from help.

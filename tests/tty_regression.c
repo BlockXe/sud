@@ -21,6 +21,7 @@
 #define TEST_SOCKET_NAME "SUD_TTY_REGRESSION"
 #define BULK (2 * 1024 * 1024)
 static const char *su_binary;
+static int compat_mode;
 static char self_path[4096];
 static volatile sig_atomic_t resized;
 static void on_resize(int sig) { (void)sig; resized = 1; }
@@ -55,6 +56,7 @@ static int helper(int argc, char **argv) {
                isatty(0), isatty(1), isatty(2), getenv("TERM"), getenv("ASUD_TEST"),
                getcwd(cwd, sizeof(cwd)), mask, !!(term.c_lflag & ECHO), term.c_cc[VINTR]);
         print_size();
+        printf("DEVICE=%s\n", isatty(0) ? ttyname(0) : "none");
         return 0;
     }
     if (!strcmp(argv[1], "--emit")) {
@@ -112,6 +114,7 @@ struct result {
     size_t count[3], os[3], es[3];
     uint64_t hash[3];
     char text[3][8192]; /* stdout pipe, stderr pipe, terminal */
+    char original_terminal[128];
 };
 
 static void capture(struct result *r, int stream, const char *data, size_t size) {
@@ -156,6 +159,7 @@ static struct result run_case(int tty_mask, int interactive, const char *command
         master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
         if (master < 0 || grantpt(master) || unlockpt(master)) abort();
         slave = open(ptsname(master), O_RDWR | O_NOCTTY | O_CLOEXEC);
+        snprintf(result.original_terminal, sizeof(result.original_terminal), "%s", ptsname(master));
         if (slave < 0 || tcgetattr(slave, &before)) abort();
         before.c_lflag |= ECHO | ICANON | ISIG;
         before.c_cc[VINTR] = 29;
@@ -188,9 +192,15 @@ static struct result run_case(int tty_mask, int interactive, const char *command
         }
         if (action == 3) close(0);
         if (action == 4) close(2);
+        if (action == 10)
+            execl(su_binary, su_binary, "-i", "-c", "exit 0", (char *)NULL);
+        if (action == 11)
+            execl(su_binary, su_binary, "--interactive", "-c", "exit 0", (char *)NULL);
+        if (action == 12)
+            execl(su_binary, su_binary, "--help", (char *)NULL);
         if (interactive == 2)
             execl(su_binary, su_binary, "-p", (char *)NULL);
-        else if (interactive)
+        else if (interactive && !compat_mode)
             execl(su_binary, su_binary, "-p", "-i", "-c", command, (char *)NULL);
         else
             execl(su_binary, su_binary, "-p", "-c", command, (char *)NULL);
@@ -298,11 +308,12 @@ static void check(int condition, const char *name, const struct result *r) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strncmp(argv[1], "--", 2)) return helper(argc, argv);
-    if (argc != 2 || getuid() != 0) {
-        fprintf(stderr, "Usage (root): %s /absolute/path/to/isolated-su\n", argv[0]);
+    if ((argc != 2 && !(argc == 3 && !strcmp(argv[2], "compat"))) || getuid() != 0) {
+        fprintf(stderr, "Usage (root): %s /absolute/path/to/isolated-su [compat]\n", argv[0]);
         return 2;
     }
     su_binary = argv[1];
+    compat_mode = argc == 3;
     ssize_t n = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
     if (n < 0) abort();
     self_path[n] = 0;
@@ -346,9 +357,20 @@ int main(int argc, char **argv) {
     struct result r = run_case(0, 0, copy, payload, BULK, 0);
     check(r.code == 0 && r.count[0] == BULK && r.hash[0] == expected_hash, "binary pipe and input EOF", &r);
     memset(payload, 'O', BULK);
+    r = run_case(0, 0, "", NULL, 0, 10);
+    check(r.code == (compat_mode ? 2 : 0), "short interactive option matches build mode", &r);
+    r = run_case(0, 0, "", NULL, 0, 11);
+    check(r.code == (compat_mode ? 2 : 0), "long interactive option matches build mode", &r);
+    r = run_case(0, 0, "", NULL, 0, 12);
+    check(r.code == 0 && !!strstr(r.text[0], "--interactive") == !compat_mode,
+          "help matches build mode", &r);
     r = run_case(7, 0, probe, NULL, 0, 0);
-    check(r.code == 0 && strstr(r.text[2], "TTY=111") && strstr(r.text[2], "SIZE=37,101"),
-          "-c passes original terminal descriptors", &r);
+    char expected_device[160];
+    snprintf(expected_device, sizeof(expected_device), "DEVICE=%s\r\n", r.original_terminal);
+    check(r.code == 0 && strstr(r.text[2], "TTY=111") && strstr(r.text[2], "SIZE=37,101") &&
+          !!strstr(r.text[2], expected_device) == !compat_mode,
+          compat_mode ? "-c automatically proxies terminal descriptors" :
+                        "-c passes original terminal descriptors", &r);
     r = run_case(7, 1, probe, NULL, 0, 0);
     char expected_cwd[8192], current_cwd[4096];
     snprintf(expected_cwd, sizeof(expected_cwd), "CWD=%s", getcwd(current_cwd, sizeof(current_cwd)));
@@ -401,7 +423,7 @@ int main(int argc, char **argv) {
           "resize with non-TTY stdin", &r);
     r = run_case(7, 0, resize, NULL, 0, 1);
     check(r.code == 0 && strstr(r.text[2], "SIZE=49,131"),
-          "direct mode forwards SIGWINCH", &r);
+          compat_mode ? "automatic PTY forwards SIGWINCH" : "direct mode forwards SIGWINCH", &r);
     r = run_case(7, 1, wait_cmd, NULL, 0, 2);
     check(r.code == 143 && r.restored, "SIGTERM restores the terminal", &r);
     r = run_case(0, 0, wait_cmd, NULL, 0, 2);

@@ -38,6 +38,16 @@
 #include "su.h"
 #include "utils.h"
 
+#ifndef SU_COMPAT_PTY
+#define SU_COMPAT_PTY 0
+#endif
+
+#if SU_COMPAT_PTY
+#define SU_OPTIONS "+c:hlmps:Vv"
+#else
+#define SU_OPTIONS "+c:hilmps:Vv"
+#endif
+
 extern int is_daemon;
 extern int daemon_from_uid;
 extern int daemon_from_pid;
@@ -368,7 +378,9 @@ static void usage(int status) {
     "Options:\n"
     "  --daemon                      start the su daemon agent\n"
     "  -c, --command COMMAND         pass COMMAND to the invoked shell\n"
+#if !SU_COMPAT_PTY
     "  -i, --interactive             proxy terminal streams through a PTY with -c\n"
+#endif
     "  -h, --help                    display this help message and exit\n"
     "  -, -l, --login                pretend the shell to be a login shell\n"
     "  -m, -p,\n"
@@ -534,11 +546,13 @@ int su_main(int argc, char *argv[], int need_client) {
     };
     struct stat st;
     int c, socket_serv_fd, fd;
-    int force_pty = 0;
+    int force_pty = SU_COMPAT_PTY;
     char buf[64], *result;
     struct option long_opts[] = {
         { "command",            required_argument,    NULL, 'c' },
+#if !SU_COMPAT_PTY
         { "interactive",        no_argument,          NULL, 'i' },
+#endif
         { "help",            no_argument,        NULL, 'h' },
         { "login",            no_argument,        NULL, 'l' },
         { "preserve-environment",    no_argument,        NULL, 'p' },
@@ -547,15 +561,17 @@ int su_main(int argc, char *argv[], int need_client) {
         { NULL, 0, NULL, 0 },
     };
 
-    while ((c = getopt_long(argc, argv, "+c:hilmps:Vv", long_opts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, SU_OPTIONS, long_opts, NULL)) != -1) {
         switch(c) {
         case 'c':
             ctx.to.shell = DEFAULT_SHELL;
             ctx.to.command = optarg;
             break;
+#if !SU_COMPAT_PTY
         case 'i':
             force_pty = 1;
             break;
+#endif
         case 'h':
             usage(EXIT_SUCCESS);
             break;
