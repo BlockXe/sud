@@ -21,9 +21,28 @@
 
 #include <android/log.h>
 
-#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-#define LOGV(...) __android_log_print(ANDROID_LOG_VERBOSE, LOG_TAG, __VA_ARGS__)
+#ifdef SU_STATIC_LINK
+#include <stdarg.h>
+#include <stdio.h>
+/* The public NDK does not ship liblog.a. Keep static binaries self-contained. */
+static inline int su_log_print(int priority, const char *tag, const char *fmt, ...) {
+    if (priority < ANDROID_LOG_WARN) return 0;
+    va_list args;
+    va_start(args, fmt);
+    fprintf(stderr, "%s: ", tag);
+    int result = vfprintf(stderr, fmt, args);
+    fputc('\n', stderr);
+    va_end(args);
+    return result;
+}
+#define SU_LOG_PRINT su_log_print
+#else
+#define SU_LOG_PRINT __android_log_print
+#endif
+
+#define LOGD(...) SU_LOG_PRINT(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) SU_LOG_PRINT(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define LOGV(...) SU_LOG_PRINT(ANDROID_LOG_VERBOSE, LOG_TAG, __VA_ARGS__)
 #define LOGW LOGD
 
 #ifdef LOG_TAG
@@ -54,7 +73,7 @@
 #define CM_ROOT_ACCESS_APPS_AND_ADB  3
 
 // DO NOT CHANGE LINE BELOW, java package name will always be the same
-#define JAVA_PACKAGE_NAME "com.koushikdutta.superuser"
+#define JAVA_PACKAGE_NAME "sud"
 
 // If --rename-manifest-package is used in AAPT, this
 // must be changed to correspond to the new APK package name
@@ -102,6 +121,11 @@ struct su_initiator {
 
 struct su_request {
     unsigned uid;
+    gid_t gid;
+    int has_gid;
+    gid_t *supp_gids;
+    size_t supp_gid_count;
+    char *context;
     char name[64];
     int login;
     int keepenv;

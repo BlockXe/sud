@@ -30,6 +30,15 @@ case has a timeout. It covers:
 - Multi-megabyte output, output drainage at exit and simultaneous backpressure.
 - Early EOF and EPIPE, ordinary/signal exit status, terminal interrupts and SIGTERM.
 - Terminal restoration and closed standard descriptors.
+- Primary/supplementary GIDs and group names, ordering and inherited-group clearing.
+- Duplicate, missing and invalid group/context arguments.
+
+Argument rejection can also be checked without root or a running daemon:
+
+```sh
+adb push tests/identity_parser.sh /data/local/tmp/sud-tty-regression/
+adb shell 'sh /data/local/tmp/sud-tty-regression/identity_parser.sh /data/local/tmp/sud-tty-regression/su-test'
+```
 
 Test binaries stay in `/data/local/tmp/sud-tty-regression` for inspection. The test
 daemon is stopped on normal completion. No system `su`, init service, mount or

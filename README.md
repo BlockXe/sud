@@ -29,6 +29,33 @@ Install this binary as `su` when that behavior is required. `make` / `make su`
 continues to build the default variant as `bin/su`. The variants use separate
 object files and can be built together with `make su su-compat` without cleaning.
 
+### CMake build
+
+Use the Android NDK CMake toolchain; `Makefile.local` is not used by CMake.
+For example, in PowerShell (with CMake and Ninja on PATH):
+
+```powershell
+$ndk = 'H:/AndroidSDK/ndk/27.0.12077973'
+cmake -S . -B build -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target su su-compat
+```
+
+Outputs are `build/bin/su` and `build/bin/su-compat`. The targets have the same
+behavior as their Make counterparts and can also be built individually.
+
+`SUD_STATIC` defaults to `OFF` (dynamic Android libc/liblog). For fully static
+executables, configure a separate build directory:
+
+```powershell
+cmake -S . -B build-static -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -DSUD_STATIC=ON
+cmake --build build-static --target su su-compat
+```
+
+Static outputs are under `build-static/bin`. Since the public NDK does not ship
+`liblog.a`, static builds write error logs to stderr and omit debug/verbose logs;
+dynamic builds retain logcat logging. Static linking does not remove the runtime
+need for Android's shell, `/proc`, `/dev/pts` and the required kernel features.
+
 ### Terminal and pipe behavior
 
 `su` opens an interactive root shell using a PTY for standard streams attached to
@@ -56,6 +83,28 @@ not depend on the command exiting. Signal termination is reported as `128 + sign
 
 **Update the client and restart `su --daemon` together.** The request protocol and
 abstract socket address encoding have changed; an old daemon is not compatible.
+
+### Groups and SELinux execution context
+
+Both build variants accept `-g`/`--group` once and `-G`/`--supp-group`
+repeatedly. Each value may be a decimal GID or a group name recognized by Android.
+`-g` selects the primary group regardless of option order. Without `-g`, the first
+`-G` selects the primary group and remains in the supplementary list. Without
+either option the primary group defaults to the target UID. Supplementary groups
+replace the daemon's inherited groups; an omitted `-G` means an empty list.
+Group-setting failures abort execution.
+
+`-Z`/`--context` accepts one nonempty SELinux execution context. The child attempts
+to write it to `/proc/self/attr/exec` before executing the command. A write failure
+is reported to stderr and execution continues in the existing context; no policy
+is installed or modified. If the kernel rejects the subsequent exec transition,
+the command fails normally. This option does not guarantee a successful transition.
+
+```sh
+su -g shell -G log -G 3003 -c 'id'
+su -G 1000 -G shell -c 'id'  # primary GID 1000
+su -Z u:r:su:s0 -c 'id -Z'
+```
 
 ### Regression tests
 

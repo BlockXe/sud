@@ -22,6 +22,7 @@
 #define BULK (2 * 1024 * 1024)
 static const char *su_binary;
 static int compat_mode;
+static const char *const *identity_options;
 static char self_path[4096];
 static volatile sig_atomic_t resized;
 static void on_resize(int sig) { (void)sig; resized = 1; }
@@ -47,6 +48,15 @@ static void print_size(void) {
     fflush(stdout);
 }
 static int helper(int argc, char **argv) {
+    if (!strcmp(argv[1], "--identity")) {
+        gid_t groups[64];
+        int count = getgroups(64, groups);
+        printf("GID=%u GROUPS=", (unsigned)getgid());
+        for (int i = 0; i < count; ++i)
+            printf("%s%u", i ? "," : "", (unsigned)groups[i]);
+        puts(";");
+        return count < 0;
+    }
     if (!strcmp(argv[1], "--probe")) {
         struct termios term = {0};
         tcgetattr(0, &term);
@@ -198,6 +208,19 @@ static struct result run_case(int tty_mask, int interactive, const char *command
             execl(su_binary, su_binary, "--interactive", "-c", "exit 0", (char *)NULL);
         if (action == 12)
             execl(su_binary, su_binary, "--help", (char *)NULL);
+        if (action == 13) {
+            char *args[32] = {(char *)su_binary};
+            int n = 1;
+            for (int i = 0; identity_options[i]; ++i)
+                args[n++] = (char *)identity_options[i];
+            if (n == 1 || (strcmp(args[n - 1], "-g") && strcmp(args[n - 1], "-Z"))) {
+                args[n++] = "-c";
+                args[n++] = (char *)command;
+            }
+            args[n] = NULL;
+            execv(su_binary, args);
+            _exit(96);
+        }
         if (interactive == 2)
             execl(su_binary, su_binary, "-p", (char *)NULL);
         else if (interactive && !compat_mode)
@@ -455,6 +478,36 @@ int main(int argc, char **argv) {
     r = run_case(7, 2, "interactive shell", script, strlen(script), 0);
     check(r.code == 0 && strstr(r.text[2], "SIZE=37,101") && r.restored,
           "default interactive shell", &r);
+    char identity[8192];
+    snprintf(identity, sizeof(identity), "%s --identity", self_path);
+    const struct {
+        const char *name;
+        const char *args[12];
+        int code;
+        const char *expected;
+    } identities[] = {
+        {"default groups clear inherited supplements", {NULL}, 0, "GID=0 GROUPS=;"},
+        {"numeric primary group", {"-g", "2000", NULL}, 0, "GID=2000 GROUPS=;"},
+        {"named primary and mixed supplementary groups", {"--group", "shell", "-G", "log", "--supp-group", "3003", NULL}, 0, "GID=2000 GROUPS=1007,3003;"},
+        {"first supplementary group selects primary", {"-G", "1000", "-G", "shell", NULL}, 0, "GID=1000 GROUPS=1000,2000;"},
+        {"explicit primary overrides earlier supplementary group", {"-G", "1000", "-g", "shell", NULL}, 0, "GID=2000 GROUPS=1000;"},
+        {"duplicate primary rejected", {"-g", "0", "--group", "root", NULL}, 2, NULL},
+        {"unknown group rejected", {"-G", "sud_nonexistent_group", NULL}, 2, NULL},
+        {"negative GID rejected", {"-g", "-1", NULL}, 2, NULL},
+        {"overflow GID rejected", {"-g", "4294967296", NULL}, 2, NULL},
+        {"reserved GID rejected", {"-G", "4294967295", NULL}, 2, NULL},
+        {"duplicate context rejected", {"-Z", "u:r:su:s0", "--context", "u:r:su:s0", NULL}, 2, NULL},
+        {"empty context rejected", {"-Z", "", NULL}, 2, NULL},
+        {"missing group argument rejected", {"-g", NULL}, 2, NULL},
+        {"missing context argument rejected", {"-Z", NULL}, 2, NULL}
+    };
+    for (size_t i = 0; i < sizeof(identities) / sizeof(identities[0]); ++i) {
+        identity_options = identities[i].args;
+        r = run_case(0, 0, identity, NULL, 0, 13);
+        check(r.code == identities[i].code &&
+              (!identities[i].expected || strstr(r.text[0], identities[i].expected)),
+              identities[i].name, &r);
+    }
     free(payload);
     kill(daemon, SIGTERM);
     waitpid(daemon, NULL, 0);

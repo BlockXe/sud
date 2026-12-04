@@ -1,0 +1,14 @@
+# 定义 su 守护进程服务
+service su_daemon /mi_ext/root/xbin/su --daemon
+    class main
+    user root
+    group root
+    seclabel u:r:su:s0
+    oneshot
+
+# 在 post-fs-data 或 boot 阶段确保权限并启动服务
+on post-fs-data
+    chmod 0755 /mi_ext/root
+    chmod 0755 /mi_ext/root/xbin
+    chmod 0755 /mi_ext/root/xbin/su
+    start su_daemon

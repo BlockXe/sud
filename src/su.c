@@ -30,6 +30,7 @@
 #include <getopt.h>
 #include <stdint.h>
 #include <pwd.h>
+#include <grp.h>
 #include <sys/stat.h>
 #include <stdarg.h>
 #include <sys/types.h>
@@ -43,9 +44,9 @@
 #endif
 
 #if SU_COMPAT_PTY
-#define SU_OPTIONS "+c:hlmps:Vv"
+#define SU_OPTIONS "+c:g:G:Z:hlmps:Vv"
 #else
-#define SU_OPTIONS "+c:hilmps:Vv"
+#define SU_OPTIONS "+c:g:G:Z:hilmps:Vv"
 #endif
 
 extern int is_daemon;
@@ -199,7 +200,57 @@ static void populate_environment(const struct su_context *ctx) {
     }
 }
 
-void set_identity(unsigned int uid) {
+static gid_t parse_group(const char *value) {
+    struct group *group = getgrnam(value);
+    if (group) return group->gr_gid;
+    /* Reject signs, whitespace, overflow, and the reserved (gid_t)-1. */
+    const char *p = value;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (*value && !*p) {
+        errno = 0;
+        unsigned long long id = strtoull(value, NULL, 10);
+        if (!errno && id < (unsigned long long)(gid_t)-1)
+            return (gid_t)id;
+    }
+    fprintf(stderr, "Unknown or invalid group: %s\n", value);
+    exit(2);
+}
+
+static void append_group(struct su_request *to, const char *value) {
+    gid_t gid = parse_group(value);
+    long limit = sysconf(_SC_NGROUPS_MAX);
+    if (limit < 0 || to->supp_gid_count >= (size_t)limit) {
+        fprintf(stderr, "Too many supplementary groups\n");
+        exit(2);
+    }
+    gid_t *groups = realloc(to->supp_gids, (to->supp_gid_count + 1) * sizeof(*groups));
+    if (!groups) exit(EXIT_FAILURE);
+    to->supp_gids = groups;
+    to->supp_gids[to->supp_gid_count++] = gid;
+}
+
+static void set_exec_context(const char *context) {
+    if (!context) return;
+    int fd = open("/proc/self/attr/exec", O_WRONLY | O_CLOEXEC);
+    int error = fd < 0 ? errno : 0;
+    const char *p = context;
+    size_t left = strlen(context);
+    while (!error && left) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { error = n < 0 ? errno : EIO; break; }
+        p += n;
+        left -= n;
+    }
+    if (fd >= 0 && close(fd) < 0 && !error) error = errno;
+    if (error)
+        fprintf(stderr, "Cannot set SELinux exec context '%s': %s\n", context, strerror(error));
+}
+
+static void set_identity(const struct su_request *to) {
+    unsigned int uid = to->uid;
+    gid_t gid = to->has_gid ? to->gid :
+                to->supp_gid_count ? to->supp_gids[0] : (gid_t)uid;
     /*
      * Set effective uid back to root, otherwise setres[ug]id will fail
      * if uid isn't root.
@@ -208,8 +259,13 @@ void set_identity(unsigned int uid) {
         PLOGE("seteuid (root)");
         exit(EXIT_FAILURE);
     }
-    if (setresgid(uid, uid, uid)) {
-        PLOGE("setresgid (%u)", uid);
+    /* Explicit supplementary groups replace inherited daemon groups. */
+    if (setgroups(to->supp_gid_count, to->supp_gids)) {
+        PLOGE("setgroups");
+        exit(EXIT_FAILURE);
+    }
+    if (setresgid(gid, gid, gid)) {
+        PLOGE("setresgid (%u)", (unsigned)gid);
         exit(EXIT_FAILURE);
     }
     if (setresuid(uid, uid, uid)) {
@@ -378,6 +434,10 @@ static void usage(int status) {
     "Options:\n"
     "  --daemon                      start the su daemon agent\n"
     "  -c, --command COMMAND         pass COMMAND to the invoked shell\n"
+    "  -g, --group GROUP             primary group (GID or name; once)\n"
+    "  -G, --supp-group GROUP        supplementary group (GID or name; repeatable)\n"
+    "                                first -G is primary if -g is absent\n"
+    "  -Z, --context CONTEXT         try to set SELinux exec context (once)\n"
 #if !SU_COMPAT_PTY
     "  -i, --interactive             proxy terminal streams through a PTY with -c\n"
 #endif
@@ -439,7 +499,8 @@ static __attribute__ ((noreturn)) void allow(struct su_context *ctx) {
     }
 
     populate_environment(ctx);
-    set_identity(ctx->to.uid);
+    set_exec_context(ctx->to.context);
+    set_identity(&ctx->to);
 
     #define PARG(arg)                                    \
         (argc + (arg) < ctx->to.argc) ? " " : "",                    \
@@ -550,6 +611,9 @@ int su_main(int argc, char *argv[], int need_client) {
     char buf[64], *result;
     struct option long_opts[] = {
         { "command",            required_argument,    NULL, 'c' },
+        { "group",              required_argument,    NULL, 'g' },
+        { "supp-group",         required_argument,    NULL, 'G' },
+        { "context",            required_argument,    NULL, 'Z' },
 #if !SU_COMPAT_PTY
         { "interactive",        no_argument,          NULL, 'i' },
 #endif
@@ -563,6 +627,24 @@ int su_main(int argc, char *argv[], int need_client) {
 
     while ((c = getopt_long(argc, argv, SU_OPTIONS, long_opts, NULL)) != -1) {
         switch(c) {
+        case 'g':
+            if (ctx.to.has_gid) {
+                fprintf(stderr, "--group may only be specified once\n");
+                exit(2);
+            }
+            ctx.to.gid = parse_group(optarg);
+            ctx.to.has_gid = 1;
+            break;
+        case 'G':
+            append_group(&ctx.to, optarg);
+            break;
+        case 'Z':
+            if (ctx.to.context || !*optarg) {
+                fprintf(stderr, "--context requires a nonempty value and may only be specified once\n");
+                exit(2);
+            }
+            ctx.to.context = optarg;
+            break;
         case 'c':
             ctx.to.shell = DEFAULT_SHELL;
             ctx.to.command = optarg;
